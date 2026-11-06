@@ -63,30 +63,47 @@ WARNING|CRITICAL)
     ;;
 esac
 
-# Execute swap cycle via sudo
+ensure_swapon() {
+    # Remove trap to prevent recursive or duplicate invocation
+    trap - EXIT INT TERM HUP
+
+    log_event "Executing primary: sudo $SWAPON -a"
+    if sudo $SWAPON -a; then
+        log_event "Swap re-enabled successfully."
+        return 0
+    else
+        log_error "Primary 'sudo $SWAPON -a' failed; waiting 1s before fallback attempt..."
+        sleep 1
+        log_event "Executing fallback: sudo $SWAPON -a"
+        if sudo $SWAPON -a; then
+            log_event "Fallback 'sudo $SWAPON -a' succeeded."
+            return 0
+        else
+            RC_SWAPON=$?
+            log_error "CRITICAL: Fallback 'sudo $SWAPON -a' failed with return code $RC_SWAPON. System running WITHOUT SWAP!"
+            return 2
+        fi
+    fi
+}
+
+# Trap ensures swapon is executed unconditionally if the script exits or is terminated (e.g. by Nagios timeout)
+trap 'ensure_swapon' EXIT INT TERM HUP
+
+# Execute swapoff via sudo
 log_event "Executing: sudo $SWAPOFF -a"
 if ! sudo $SWAPOFF -a; then
     RC_SWAPOFF=$?
-    log_error "CRITICAL: 'sudo $SWAPOFF -a' failed with return code $RC_SWAPOFF (insufficient RAM or locked memory)."
-    # Re-enable swap immediately to keep existing swap active
-    sudo $SWAPON -a || true
+    log_error "WARNING: 'sudo $SWAPOFF -a' failed with return code $RC_SWAPOFF (insufficient RAM, locked memory, or timeout). Re-enabling swap unconditionally."
+    ensure_swapon
     exit 1
 fi
 
-log_event "Executing primary: sudo $SWAPON -a"
-if sudo $SWAPON -a; then
+# swapoff succeeded; execute unconditional swapon
+ensure_swapon
+SWAPON_EXIT=$?
+if [ $SWAPON_EXIT -eq 0 ]; then
     log_event "Swap refresh completed successfully."
     exit 0
 else
-    log_error "Primary 'sudo $SWAPON -a' failed; waiting 1s before fallback attempt..."
-    sleep 1
-    log_event "Executing fallback: sudo $SWAPON -a"
-    if sudo $SWAPON -a; then
-        log_event "Fallback 'sudo $SWAPON -a' succeeded."
-        exit 0
-    else
-        RC_SWAPON=$?
-        log_error "CRITICAL: Fallback 'sudo $SWAPON -a' failed with return code $RC_SWAPON. System running WITHOUT SWAP!"
-        exit 2
-    fi
+    exit $SWAPON_EXIT
 fi
