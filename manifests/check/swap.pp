@@ -57,6 +57,7 @@ class nagios::check::swap (
       ensure => $ensure,
       plugin => 'swap-refresh',
       sudo   => true,
+      args   => '',
     }
 
     file { '/etc/sudoers.d/nagios_refresh_swap':
