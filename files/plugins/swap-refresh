@@ -1,0 +1,128 @@
+#!/bin/bash
+# ==============================================================================
+# /usr/lib64/nagios/plugins/swap-refresh
+#
+# Client-side privileged swap cycle helper invoked via NRPE + sudo by Nagios
+# event_handler refresh-swap (pers-admin.246).
+#
+# 1. Acquires an exclusive lock to serialize concurrent NRPE invocations.
+# 2. Checks /proc/meminfo so swapoff -a is skipped safely if MemAvailable lacks
+#    sufficient headroom for SwapUsed + MIN_HEADROOM_KB.
+# 3. Runs swapoff -a under a bounded timeout (default 18s) so swapon -a always
+#    completes before NRPE (25s) or Nagios event_handler_timeout (30s).
+# 4. Registers an EXIT/INT/TERM/HUP trap guaranteeing swapon -a (with 1s retry)
+#    so the host never remains without swap.
+# ==============================================================================
+
+set -u
+
+MEMINFO_FILE="${TEST_MEMINFO:-/proc/meminfo}"
+SWAPOFF_BIN="${TEST_SWAPOFF:-/sbin/swapoff}"
+SWAPON_BIN="${TEST_SWAPON:-/sbin/swapon}"
+TIMEOUT_BIN="${TEST_TIMEOUT:-/usr/bin/timeout}"
+FLOCK_BIN="${TEST_FLOCK:-/usr/bin/flock}"
+LOGGER="${TEST_LOGGER:-/usr/bin/logger}"
+LOCK_FILE="${TEST_LOCK_FILE:-/var/run/nagios-swap-refresh.lock}"
+MIN_HEADROOM_KB="${TEST_MIN_HEADROOM_KB:-131072}"
+SWAPOFF_TIMEOUT="${TEST_SWAPOFF_TIMEOUT:-18}"
+SLEEP_SECS="${TEST_SLEEP_SECS:-1}"
+
+log_event() {
+    "$LOGGER" -t swap-refresh -p daemon.notice "$*"
+}
+
+log_error() {
+    "$LOGGER" -t swap-refresh -p daemon.err "$*"
+}
+
+exec 200>"$LOCK_FILE"
+if ! "$FLOCK_BIN" -w 5 200; then
+    log_error "Timed out acquiring lock $LOCK_FILE"
+    echo "CRITICAL: Timed out acquiring lock $LOCK_FILE"
+    exit 2
+fi
+
+if [ ! -r "$MEMINFO_FILE" ]; then
+    log_error "Cannot read $MEMINFO_FILE"
+    echo "CRITICAL: Cannot read $MEMINFO_FILE"
+    exit 2
+fi
+
+read_meminfo_kb() {
+    local key="$1"
+    awk -v k="$key:" '$1 == k { print $2; exit }' "$MEMINFO_FILE"
+}
+
+mem_avail_kb=$(read_meminfo_kb "MemAvailable")
+swap_total_kb=$(read_meminfo_kb "SwapTotal")
+swap_free_kb=$(read_meminfo_kb "SwapFree")
+
+case "${mem_avail_kb:-}" in ''|*[!0-9]*) mem_avail_kb=0 ;; esac
+case "${swap_total_kb:-}" in ''|*[!0-9]*) swap_total_kb=0 ;; esac
+case "${swap_free_kb:-}" in ''|*[!0-9]*) swap_free_kb=0 ;; esac
+
+if [ "$swap_total_kb" -eq 0 ]; then
+    log_event "No swap configured; skipping swap refresh"
+    echo "OK: No swap configured"
+    exit 0
+fi
+
+swap_used_kb=$((swap_total_kb - swap_free_kb))
+if [ "$swap_used_kb" -le 0 ]; then
+    log_event "Swap usage is already 0 kB; skipping swap refresh"
+    echo "OK: Swap usage is already 0 kB"
+    exit 0
+fi
+
+needed_kb=$((swap_used_kb + MIN_HEADROOM_KB))
+if [ "$mem_avail_kb" -lt "$needed_kb" ]; then
+    log_error "Insufficient MemAvailable (${mem_avail_kb} kB) to safely swapoff ${swap_used_kb} kB (need ${needed_kb} kB)"
+    echo "CRITICAL: Insufficient MemAvailable (${mem_avail_kb} kB) to safely swapoff ${swap_used_kb} kB (need ${needed_kb} kB)"
+    exit 2
+fi
+
+ensure_swapon() {
+    trap - EXIT INT TERM HUP
+    log_event "Executing primary: $SWAPON_BIN -a"
+    if "$SWAPON_BIN" -a 200>&-; then
+        log_event "Swap re-enabled successfully."
+        return 0
+    fi
+    log_error "Primary '$SWAPON_BIN -a' failed; waiting ${SLEEP_SECS}s before fallback attempt..."
+    if [ -n "$SLEEP_SECS" ] && [ "$SLEEP_SECS" != "0" ]; then
+        sleep "$SLEEP_SECS"
+    fi
+    log_event "Executing fallback: $SWAPON_BIN -a"
+    if "$SWAPON_BIN" -a 200>&-; then
+        log_event "Fallback '$SWAPON_BIN -a' succeeded."
+        return 0
+    fi
+    rc_swapon=$?
+    log_error "CRITICAL: Fallback '$SWAPON_BIN -a' failed with rc=$rc_swapon. System running WITHOUT SWAP!"
+    return 2
+}
+
+trap 'ensure_swapon' EXIT INT TERM HUP
+
+log_event "Executing bounded swapoff (${SWAPOFF_TIMEOUT}s) to clear ${swap_used_kb} kB swap (MemAvailable=${mem_avail_kb} kB)"
+if ! "$TIMEOUT_BIN" "$SWAPOFF_TIMEOUT" "$SWAPOFF_BIN" -a 200>&-; then
+    rc_swapoff=$?
+    log_error "WARNING: 'swapoff -a' failed/timed out (rc=$rc_swapoff). Re-enabling swap unconditionally."
+    ensure_swapon
+    swapon_rc=$?
+    echo "WARNING: swapoff -a failed/timed out (rc=$rc_swapoff); swapon_rc=$swapon_rc"
+    if [ "$swapon_rc" -ne 0 ]; then
+        exit "$swapon_rc"
+    fi
+    exit 1
+fi
+
+ensure_swapon
+swapon_rc=$?
+if [ "$swapon_rc" -eq 0 ]; then
+    log_event "Swap refresh completed successfully (cleared ${swap_used_kb} kB)."
+    echo "OK: Swap refresh completed successfully (cleared ${swap_used_kb} kB)"
+    exit 0
+fi
+echo "CRITICAL: swapon -a failed after swapoff (rc=$swapon_rc)"
+exit "$swapon_rc"

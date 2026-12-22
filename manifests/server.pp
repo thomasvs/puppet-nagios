@@ -176,6 +176,22 @@ class nagios::server (
     }
   }
 
+  if !defined(File["${plugin_dir}/eventhandlers"]) {
+    file { "${plugin_dir}/eventhandlers":
+      ensure => directory,
+      owner  => 'root',
+      group  => 'root',
+      mode   => '0755',
+    }
+  }
+  file { "${plugin_dir}/eventhandlers/refresh-swap":
+    owner   => 'nagios',
+    group   => 'nagios',
+    mode    => '0755',
+    source  => 'puppet:///modules/nagios/plugins/eventhandlers/refresh-swap',
+    require => [Package['nagios'], File["${plugin_dir}/eventhandlers"]],
+  }
+
   # Other packages
   # For the default email notifications to work
   ensure_packages(['mailx'])
@@ -473,7 +489,7 @@ class nagios::server (
     command_line => "${nrpe} -c check_swap",
   }
   nagios_command { 'refresh-swap':
-    command_line => '$USER1$/eventhandlers/refresh-swap $SERVICESTATE$ $SERVICESTATETYPE$ $SERVICEATTEMPT$',
+    command_line => '$USER1$/eventhandlers/refresh-swap $SERVICESTATE$ $SERVICESTATETYPE$ $SERVICEATTEMPT$ $HOSTADDRESS$ $HOSTNAME$',
   }
   nagios_command { 'check_nrpe_disk':
     command_line => "${nrpe} -c check_disk",

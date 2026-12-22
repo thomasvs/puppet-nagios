@@ -1,48 +1,112 @@
-#!/bin/sh
+#!/bin/bash
 # ==============================================================================
 # /usr/lib64/nagios/plugins/eventhandlers/refresh-swap
 #
-# Nagios event handler to refresh swap (swapoff -a; swapon -a; swapon -a fallback)
-# Triggered on WARNING or CRITICAL state transitions.
+# Nagios event handler to trigger a cooldown-guarded, per-host remote
+# swap_refresh via NRPE when check_swap reports WARNING or CRITICAL.
 #
 # Arguments:
 #   $1 = SERVICESTATE       (OK, WARNING, UNKNOWN, CRITICAL)
 #   $2 = SERVICESTATETYPE   (SOFT, HARD)
 #   $3 = SERVICEATTEMPT     (1, 2, 3, ...)
+#   $4 = HOSTADDRESS        (target host IP/hostname for check_nrpe)
+#   $5 = HOSTNAME           (optional host label for per-host state/lock files)
 # ==============================================================================
 
-SWAPOFF="/sbin/swapoff"
-SWAPON="/sbin/swapon"
-LOGGER="/usr/bin/logger"
+set -u
+
+CHECK_NRPE_BIN="${TEST_CHECK_NRPE:-/usr/lib64/nagios/plugins/check_nrpe}"
+LOGGER="${TEST_LOGGER:-/usr/bin/logger}"
+FLOCK_BIN="${TEST_FLOCK:-/usr/bin/flock}"
+NRPE_COMMAND="${TEST_NRPE_COMMAND:-swap_refresh}"
+NRPE_TIMEOUT="${TEST_NRPE_TIMEOUT:-25}"
+STATE_DIR="${TEST_STATE_DIR:-/var/spool/nagios}"
+MAX_CONSECUTIVE_FAILURES="${TEST_MAX_FAILURES:-4}"
+
+STATE="${1:-}"
+STATETYPE="${2:-}"
+ATTEMPT="${3:-0}"
+HOSTADDRESS="${4:-}"
+HOST_LABEL="${5:-$HOSTADDRESS}"
+
+if [ -z "$HOSTADDRESS" ]; then
+    "$LOGGER" -t nagios-refresh-swap -p daemon.err "Missing HOSTADDRESS argument; aborting"
+    exit 1
+fi
+
+HOST_KEY=$(printf '%s' "$HOST_LABEL" | tr -c 'A-Za-z0-9._-' '_')
+STATE_FILE="${TEST_STATE_FILE:-${STATE_DIR}/swap_refresh_${HOST_KEY}.state}"
+LOCK_FILE="${TEST_LOCK_FILE:-${STATE_DIR}/swap_refresh_${HOST_KEY}.lock}"
 
 log_event() {
-    $LOGGER -t nagios-refresh-swap -p daemon.notice "$@"
+    "$LOGGER" -t nagios-refresh-swap -p daemon.notice "[$HOST_LABEL] $*"
 }
 
 log_error() {
-    $LOGGER -t nagios-refresh-swap -p daemon.err "$@"
+    "$LOGGER" -t nagios-refresh-swap -p daemon.err "[$HOST_LABEL] $*"
 }
 
-STATE="$1"
-STATETYPE="$2"
-ATTEMPT="$3"
+now_epoch() {
+    if [ -n "${TEST_NOW_EPOCH:-}" ]; then
+        printf '%s\n' "$TEST_NOW_EPOCH"
+    else
+        date +%s
+    fi
+}
+
+read_state() {
+    last_ts=0
+    fail_count=0
+    if [ -f "$STATE_FILE" ]; then
+        read -r last_ts fail_count < "$STATE_FILE" 2>/dev/null || true
+    fi
+    case "${last_ts:-}" in
+        ''|*[!0-9]*) last_ts=0 ;;
+    esac
+    case "${fail_count:-}" in
+        ''|*[!0-9]*) fail_count=0 ;;
+    esac
+}
+
+write_state() {
+    local ts="$1"
+    local fails="$2"
+    local state_parent
+    state_parent=$(dirname "$STATE_FILE")
+    mkdir -p "$state_parent" 2>/dev/null || true
+    printf '%s %s\n' "$ts" "$fails" > "${STATE_FILE}.tmp.$$" && mv -f "${STATE_FILE}.tmp.$$" "$STATE_FILE"
+}
+
+cooldown_for_failures() {
+    case "$1" in
+        0) echo 0 ;;
+        1) echo 300 ;;
+        2) echo 900 ;;
+        *) echo 1800 ;;
+    esac
+}
 
 case "$STATE" in
 OK)
-    # Service recovered or normal; no action required.
+    exec 200>"$LOCK_FILE"
+    "$FLOCK_BIN" -w 5 200 || exit 0
+    read_state
+    if [ "$fail_count" -gt 0 ]; then
+        log_event "Swap recovered (OK); resetting consecutive_failures from $fail_count to 0"
+        write_state "$last_ts" 0
+    fi
     exit 0
     ;;
 UNKNOWN)
-    # Indeterminate check plugin failure; do not attempt blind swap cycle.
     exit 0
     ;;
 WARNING|CRITICAL)
     case "$STATETYPE" in
     SOFT)
-        # Wait until the 3rd soft attempt before cycling swap to avoid churn on spikes.
+        # generic-service uses max_check_attempts=3 (SOFT 1 -> SOFT 2 -> HARD 3).
+        # Skip SOFT 1 to let transient spikes settle; remediate on SOFT 2+ before paging.
         case "$ATTEMPT" in
-        3)
-            log_event "Triggering swap refresh on 3rd SOFT $STATE state..."
+        2|3)
             ;;
         *)
             exit 0
@@ -50,8 +114,6 @@ WARNING|CRITICAL)
         esac
         ;;
     HARD)
-        # If the service reached a HARD failure state, attempt a definitive swap cycle.
-        log_event "Triggering swap refresh on HARD $STATE state (attempt $ATTEMPT)..."
         ;;
     *)
         exit 0
@@ -63,47 +125,36 @@ WARNING|CRITICAL)
     ;;
 esac
 
-ensure_swapon() {
-    # Remove trap to prevent recursive or duplicate invocation
-    trap - EXIT INT TERM HUP
-
-    log_event "Executing primary: sudo $SWAPON -a"
-    if sudo $SWAPON -a; then
-        log_event "Swap re-enabled successfully."
-        return 0
-    else
-        log_error "Primary 'sudo $SWAPON -a' failed; waiting 1s before fallback attempt..."
-        sleep 1
-        log_event "Executing fallback: sudo $SWAPON -a"
-        if sudo $SWAPON -a; then
-            log_event "Fallback 'sudo $SWAPON -a' succeeded."
-            return 0
-        else
-            RC_SWAPON=$?
-            log_error "CRITICAL: Fallback 'sudo $SWAPON -a' failed with return code $RC_SWAPON. System running WITHOUT SWAP!"
-            return 2
-        fi
-    fi
-}
-
-# Trap ensures swapon is executed unconditionally if the script exits or is terminated (e.g. by Nagios timeout)
-trap 'ensure_swapon' EXIT INT TERM HUP
-
-# Execute swapoff via sudo
-log_event "Executing: sudo $SWAPOFF -a"
-if ! sudo $SWAPOFF -a; then
-    RC_SWAPOFF=$?
-    log_error "WARNING: 'sudo $SWAPOFF -a' failed with return code $RC_SWAPOFF (insufficient RAM, locked memory, or timeout). Re-enabling swap unconditionally."
-    ensure_swapon
+exec 200>"$LOCK_FILE"
+if ! "$FLOCK_BIN" -w 5 200; then
+    log_error "Timed out acquiring lock $LOCK_FILE; skipping swap refresh remediation"
     exit 1
 fi
 
-# swapoff succeeded; execute unconditional swapon
-ensure_swapon
-SWAPON_EXIT=$?
-if [ $SWAPON_EXIT -eq 0 ]; then
-    log_event "Swap refresh completed successfully."
+read_state
+NOW=$(now_epoch)
+
+if [ "$fail_count" -ge "$MAX_CONSECUTIVE_FAILURES" ]; then
+    log_error "Circuit breaker open after $fail_count consecutive swap refresh attempts without recovery; suppressing until OK"
+    exit 1
+fi
+
+COOLDOWN=$(cooldown_for_failures "$fail_count")
+ELAPSED=$((NOW - last_ts))
+if [ "$fail_count" -gt 0 ] && [ "$ELAPSED" -lt "$COOLDOWN" ]; then
+    log_event "Cooldown active for swap refresh remediation (${ELAPSED}s < ${COOLDOWN}s, consecutive_failures=$fail_count, state=${STATETYPE}/${ATTEMPT}); skipping"
+    exit 0
+fi
+
+NEW_FAILS=$((fail_count + 1))
+write_state "$NOW" "$NEW_FAILS"
+
+log_event "Triggering remote NRPE $NRPE_COMMAND on $HOSTADDRESS (${STATETYPE} ${STATE} attempt=${ATTEMPT}, cycle=#${NEW_FAILS})..."
+if output=$("$CHECK_NRPE_BIN" -H "$HOSTADDRESS" -t "$NRPE_TIMEOUT" -c "$NRPE_COMMAND" 200>&-); then
+    log_event "Remote $NRPE_COMMAND succeeded (cycle=#${NEW_FAILS}): $output"
     exit 0
 else
-    exit $SWAPON_EXIT
+    rc=$?
+    log_error "Remote $NRPE_COMMAND failed (rc=$rc, cycle=#${NEW_FAILS}): $output"
+    exit 1
 fi

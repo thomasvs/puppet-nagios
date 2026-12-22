@@ -1,2 +1,2 @@
 Defaults !requiretty
-nagios ALL = (root) NOPASSWD: /sbin/swapoff -a, /sbin/swapon -a
+<%= scope.lookupvar('nagios::client::nrpe_user') %> ALL = (root) NOPASSWD: <%= scope.lookupvar('nagios::client::plugin_dir') %>/swap-refresh
