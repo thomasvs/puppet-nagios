@@ -105,12 +105,15 @@ ensure_swapon() {
 trap 'ensure_swapon' EXIT INT TERM HUP
 
 log_event "Executing bounded swapoff (${SWAPOFF_TIMEOUT}s) to clear ${swap_used_kb} kB swap (MemAvailable=${mem_avail_kb} kB)"
-if ! "$TIMEOUT_BIN" "$SWAPOFF_TIMEOUT" "$SWAPOFF_BIN" -a 200>&-; then
-    rc_swapoff=$?
+rc_swapoff=0
+"$TIMEOUT_BIN" "$SWAPOFF_TIMEOUT" "$SWAPOFF_BIN" -a 200>&- || rc_swapoff=$?
+if [ "$rc_swapoff" -ne 0 ]; then
     log_error "WARNING: 'swapoff -a' failed/timed out (rc=$rc_swapoff). Re-enabling swap unconditionally."
     ensure_swapon
     swapon_rc=$?
-    echo "WARNING: swapoff -a failed/timed out (rc=$rc_swapoff); swapon_rc=$swapon_rc"
+    new_swap_free_kb=$(read_meminfo_kb "SwapFree")
+    case "${new_swap_free_kb:-}" in ''|*[!0-9]*) new_swap_free_kb=0 ;; esac
+    echo "WARNING: swapoff -a failed/timed out (rc=$rc_swapoff); swapon_rc=$swapon_rc; SwapFree=${new_swap_free_kb}/${swap_total_kb} kB"
     if [ "$swapon_rc" -ne 0 ]; then
         exit "$swapon_rc"
     fi
