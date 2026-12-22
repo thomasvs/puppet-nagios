@@ -42,7 +42,7 @@ class nagios::check::swap (
   }
 
   if $manage_event_handler {
-    file { '/usr/lib64/nagios/plugins/eventhandlers/refresh-swap':
+    file { "${::nagios::client::plugin_dir}/swap-refresh":
       ensure => $ensure ? {
         'absent' => absent,
         default  => file,
@@ -50,7 +50,13 @@ class nagios::check::swap (
       owner  => 'root',
       group  => 'root',
       mode   => '0755',
-      source => 'puppet:///modules/nagios/plugins/eventhandlers/refresh-swap',
+      source => 'puppet:///modules/nagios/plugins/swap-refresh',
+    }
+
+    nagios::client::nrpe_file { 'swap_refresh':
+      ensure => $ensure,
+      plugin => 'swap-refresh',
+      sudo   => true,
     }
 
     file { '/etc/sudoers.d/nagios_refresh_swap':
